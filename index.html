@@ -207,7 +207,7 @@ const VIDEO_MAX_BITRATE = 12000000;           // 1080p60 precisa de ~8-12 Mbps
 const VIDEO_START_KBPS = 6000;                // começa alto em vez de ~300 kbps
 const VIDEO_MIN_KBPS = 1500;
 const AUDIO_MAX_BITRATE = 256000;
-const PLAYOUT_BUFFER_MS = 400;                // buffer do lado de quem assiste: absorve oscilações da rede (menos travadas)
+const PLAYOUT_BUFFER_MS = 0;                  // 0 = sem buffer extra (menor atraso possível). Ex.: 400 deixa mais fluido em rede instável
 const MAX_RTC_RETRIES = 4;
 const REACTIONS = ['❤️', '😂', '😱'];
 
