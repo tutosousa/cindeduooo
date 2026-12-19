@@ -98,6 +98,7 @@ body{-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
 .controls{padding:1.25rem .6rem .6rem;gap:.4rem}.reaction-btn{width:38px;height:38px;font-size:1.15rem}.icon-btn{width:36px;height:36px}#volume{width:80px}
 .role-host .stage{aspect-ratio:auto;flex:1;max-height:none}}
 @media(max-width:480px){#copy-link{display:none}}
+.stats{position:absolute;top:1rem;left:1rem;z-index:7;padding:.6rem .8rem;border-radius:10px;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre;background:rgba(0,0,0,.72);border:1px solid var(--border);pointer-events:none}
 </style>
 </head>
 <body>
@@ -128,7 +129,8 @@ body{-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
     <button id="copy-link" class="btn btn--sm" hidden>Copiar link</button>
     <div class="spacer"></div>
     <div id="status" class="status status--connecting" role="status"><span class="status__dot"></span><span id="status-text">Conectando...</span></div>
-    <button id="chat-toggle" class="icon-btn" aria-label="Mostrar ou esconder o chat">💬<span id="chat-badge" class="badge" hidden>0</span></button>
+    <button id="stats-toggle" class="icon-btn" aria-label="Mostrar qualidade da conexão" title="Qualidade da conexão">📊</button>
+    <button id="chat-toggle"class="icon-btn" aria-label="Mostrar ou esconder o chat">💬<span id="chat-badge" class="badge" hidden>0</span></button>
   </header>
 
   <main class="layout" id="layout">
@@ -153,6 +155,7 @@ body{-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
       <button id="unmute-btn" class="unmute" hidden>🔇 Toque para ativar o som</button>
       <div id="reaction-layer" class="reaction-layer"></div>
       <div id="toasts" class="toasts"></div>
+      <div id="stats" class="stats" hidden></div>
 
       <div class="controls">
         <div class="group" id="reaction-buttons">
@@ -199,8 +202,12 @@ body{-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
 const ID_PREFIX = 'cineduo-7f3a-';           // evita colisão com outros apps que usam o PeerJS
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const MAX_VIEWERS = 1;                        // v1: host + 1 pessoa
-const VIDEO_MAX_BITRATE = 8000000;
+const VIDEO_FPS = 60;
+const VIDEO_MAX_BITRATE = 12000000;           // 1080p60 precisa de ~8-12 Mbps
+const VIDEO_START_KBPS = 6000;                // começa alto em vez de ~300 kbps
+const VIDEO_MIN_KBPS = 1500;
 const AUDIO_MAX_BITRATE = 256000;
+const PLAYOUT_BUFFER_MS = 400;                // buffer do lado de quem assiste: absorve oscilações da rede (menos travadas)
 const MAX_RTC_RETRIES = 4;
 const REACTIONS = ['❤️', '😂', '😱'];
 
@@ -379,18 +386,114 @@ function tuneOpus(sdp) {
   if (fi === -1) lines.splice(ri + 1, 0, line); else lines[fi] = line;
   return lines.join('\r\n');
 }
+/** Bitrate inicial/mínimo/máximo do vídeo (parâmetros x-google-* do Chrome/Edge). */
+function tuneVideo(sdp) {
+  const lines = sdp.split('\r\n');
+  const extra = 'x-google-start-bitrate=' + VIDEO_START_KBPS + ';x-google-min-bitrate=' + VIDEO_MIN_KBPS + ';x-google-max-bitrate=' + Math.round(VIDEO_MAX_BITRATE / 1000);
+  const pts = [];
+  lines.forEach((l) => { const m = l.match(/^a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\/90000/i); if (m) pts.push(m[1]); });
+  for (const pt of pts) {
+    const prefix = 'a=fmtp:' + pt + ' ';
+    const fi = lines.findIndex((l) => l.startsWith(prefix));
+    if (fi !== -1) { if (!lines[fi].includes('x-google-')) lines[fi] += ';' + extra; }
+    else {
+      const ri = lines.findIndex((l) => l.startsWith('a=rtpmap:' + pt + ' '));
+      lines.splice(ri + 1, 0, prefix + extra);
+    }
+  }
+  return lines.join('\r\n');
+}
+function tuneSdp(sdp) { return tuneVideo(tuneOpus(sdp)); }
 async function applySenderParams(pc) {
   for (const s of pc.getSenders()) {
     if (!s.track) continue;
     try {
       const p = s.getParameters();
       if (!p.encodings || !p.encodings.length) continue;
-      if (s.track.kind === 'video') { p.encodings[0].maxBitrate = VIDEO_MAX_BITRATE; p.encodings[0].maxFramerate = 30; }
-      else p.encodings[0].maxBitrate = AUDIO_MAX_BITRATE;
+      if (s.track.kind === 'video') {
+        p.encodings[0].maxBitrate = VIDEO_MAX_BITRATE;
+        p.encodings[0].maxFramerate = VIDEO_FPS;
+        p.encodings[0].scaleResolutionDownBy = 1;
+        p.encodings[0].networkPriority = p.encodings[0].priority = 'high';
+        p.degradationPreference = 'maintain-resolution'; // trava em 1080p: sob aperto, cai o FPS e nunca a resolução
+      } else {
+        p.encodings[0].maxBitrate = AUDIO_MAX_BITRATE;
+        p.encodings[0].networkPriority = p.encodings[0].priority = 'high';
+      }
       await s.setParameters(p);
     } catch (_) {}
   }
 }
+/** Viewer: um pouco de buffer deixa o vídeo fluido mesmo com a rede oscilando. */
+function applyReceiverBuffer(pc) {
+  for (const r of pc.getReceivers()) {
+    try {
+      if ('jitterBufferTarget' in r) r.jitterBufferTarget = PLAYOUT_BUFFER_MS;
+      else if ('playoutDelayHint' in r) r.playoutDelayHint = PLAYOUT_BUFFER_MS / 1000;
+    } catch (_) {}
+  }
+}
+
+/* ---------- painel de qualidade (📊) ---------- */
+const stats = (() => {
+  let timer = null, last = null, warned = {}, limitSince = {};
+  const fmtKbps = (k) => (k >= 1000 ? (k / 1000).toFixed(1) + ' Mbps' : Math.round(k) + ' kbps');
+  function currentPc() {
+    if (S.role === 'host') { for (const v of host.viewers.values()) if (v.call && v.call.peerConnection) return v.call.peerConnection; return null; }
+    return viewer.call && viewer.call.peerConnection;
+  }
+  function warnOnce(key, text) { if (!warned[key]) { warned[key] = true; toast(text, true); } }
+  async function tick() {
+    const pc = currentPc();
+    if (!pc || pc.connectionState !== 'connected') { render('Sem transmissão ativa.'); last = null; return; }
+    const rep = await pc.getStats();
+    let rtp = null, pair = null, local = null, transportPair = null;
+    rep.forEach((s) => {
+      if (s.kind === 'video' && s.type === (S.role === 'host' ? 'outbound-rtp' : 'inbound-rtp')) rtp = s;
+      if (s.type === 'transport' && s.selectedCandidatePairId) transportPair = s.selectedCandidatePairId;
+    });
+    rep.forEach((s) => { if (s.type === 'candidate-pair' && (s.id === transportPair || (!transportPair && s.nominated && s.state === 'succeeded'))) pair = s; });
+    if (pair) local = rep.get(pair.localCandidateId);
+    const remote = pair && rep.get(pair.remoteCandidateId);
+    const relay = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
+    if (!rtp) { render('Aguardando vídeo...'); return; }
+    const bytes = S.role === 'host' ? rtp.bytesSent : rtp.bytesReceived;
+    const kbps = last ? ((bytes - last.bytes) * 8) / (rtp.timestamp - last.ts) : 0;
+    const lostPct = last && S.role !== 'host' ? (() => { const l = rtp.packetsLost - last.lost, r = rtp.packetsReceived - last.recv; return l + r > 0 ? (100 * l) / (l + r) : 0; })() : 0;
+    last = { bytes, ts: rtp.timestamp, lost: rtp.packetsLost, recv: rtp.packetsReceived };
+    const codec = rtp.codecId && rep.get(rtp.codecId) ? rep.get(rtp.codecId).mimeType.replace('video/', '') : '?';
+    const out = [
+      'Resolução : ' + (rtp.frameWidth ? rtp.frameWidth + 'x' + rtp.frameHeight : '?'),
+      'FPS       : ' + (rtp.framesPerSecond != null ? Math.round(rtp.framesPerSecond) : '?'),
+      'Bitrate   : ' + fmtKbps(kbps),
+      'Codec     : ' + codec,
+      'Rota      : ' + (relay ? 'servidor TURN (limitada)' : 'direta'),
+    ];
+    if (pair && pair.currentRoundTripTime != null) out.push('Ping      : ' + Math.round(pair.currentRoundTripTime * 1000) + ' ms');
+    if (S.role === 'host') {
+      if (pair && pair.availableOutgoingBitrate) out.push('Upload est: ' + fmtKbps(pair.availableOutgoingBitrate / 1000));
+      const lim = rtp.qualityLimitationReason || 'none';
+      out.push('Limitação : ' + ({ none: 'nenhuma', cpu: 'PROCESSADOR', bandwidth: 'INTERNET (upload)', other: 'outra' }[lim] || lim));
+      const now = Date.now();
+      for (const k of ['cpu', 'bandwidth']) {
+        if (lim === k) { limitSince[k] = limitSince[k] || now; } else limitSince[k] = 0;
+      }
+      if (limitSince.cpu && now - limitSince.cpu > 8000) warnOnce('cpu', 'Seu computador está no limite e a qualidade caiu. Feche outros programas/abas, ou compartilhe só a aba do filme (em vez da tela inteira).');
+      if (limitSince.bandwidth && now - limitSince.bandwidth > 15000) warnOnce('bw', 'Sua internet (upload) está limitando a qualidade. Se puder, use cabo ou fique mais perto do roteador e pause downloads.');
+    } else {
+      out.push('Perda     : ' + lostPct.toFixed(1) + '%');
+      if (rtp.freezeCount != null) out.push('Travadas  : ' + rtp.freezeCount);
+    }
+    if (relay) warnOnce('relay', 'A conexão está passando por um servidor intermediário (TURN), o que limita a qualidade. Tentar outra rede (ex.: sem VPN) pode ajudar.');
+    render(out.join('\n'));
+  }
+  function render(t) { $('stats').textContent = t; }
+  function loop() { tick().catch(() => {}); }
+  // Roda sempre em segundo plano (para os avisos), o painel só aparece quando ligado.
+  function start() { if (!timer) timer = setInterval(loop, 1000); }
+  $('stats-toggle').onclick = () => { $('stats').hidden = !$('stats').hidden; loop(); };
+  return { start };
+})();
 /** O PeerJS cria a RTCPeerConnection internamente; espera ela existir. */
 function withPc(call, cb) {
   let tries = 0;
@@ -541,9 +644,10 @@ function callViewer(id) {
   const v = host.viewers.get(id);
   if (!v || !host.stream || !S.peer.open) return;
   try { v.call && v.call.close(); } catch (_) {}
-  const call = S.peer.call(id, host.stream, { sdpTransform: tuneOpus });
+  const call = S.peer.call(id, host.stream, { sdpTransform: tuneSdp });
   v.call = call;
   withPc(call, (pc) => {
+    applySenderParams(pc);
     pc.addEventListener('connectionstatechange', () => {
       if (v.call !== call) return;
       if (pc.connectionState === 'connected') applySenderParams(pc);
@@ -557,7 +661,7 @@ function callViewer(id) {
 
 async function captureScreen() {
   const opts = {
-    video: { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 30, max: 30 } },
+    video: { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: VIDEO_FPS, max: VIDEO_FPS } },
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 }, suppressLocalAudioPlayback: false },
     systemAudio: 'include', windowAudio: 'system', surfaceSwitching: 'include', selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'include',
   };
@@ -581,7 +685,12 @@ async function startShare() {
     return;
   }
   const vt = stream.getVideoTracks()[0], at = stream.getAudioTracks()[0];
-  if (vt) { vt.contentHint = 'motion'; vt.addEventListener('ended', () => { if (host.stream === stream) stopShare(); }); }
+  if (vt) {
+    vt.contentHint = 'motion';
+    vt.addEventListener('ended', () => { if (host.stream === stream) stopShare(); });
+    const st = vt.getSettings ? vt.getSettings() : {};
+    if (st.height && st.height < 1000) toast('O que você compartilhou tem só ' + st.width + 'x' + st.height + ', menos que 1080p. Deixe o filme em tela cheia/maximizado ou compartilhe a tela inteira.', true);
+  }
   if (at) at.contentHint = 'music';
   const old = host.stream;
   host.stream = stream;
@@ -752,8 +861,12 @@ function acceptCall(call) {
   clearTimeout(viewer.offerTimer);
   closeCall();
   viewer.call = call;
-  call.answer(undefined, { sdpTransform: tuneOpus });
-  call.on('stream', (stream) => { if (viewer.call === call) onRemoteStream(stream); });
+  call.answer(undefined, { sdpTransform: tuneSdp });
+  call.on('stream', (stream) => {
+    if (viewer.call !== call) return;
+    if (call.peerConnection) applyReceiverBuffer(call.peerConnection);
+    onRemoteStream(stream);
+  });
   call.on('close', () => { if (viewer.call === call) viewer.call = null; });
   call.on('error', (e) => console.warn('[viewer] chamada:', e));
   const connectTimer = setTimeout(() => {
@@ -764,7 +877,7 @@ function acceptCall(call) {
       if (viewer.call !== call || !viewer.sharing) return;
       clearTimeout(viewer.discTimer);
       const st = pc.connectionState;
-      if (st === 'connected') { clearTimeout(connectTimer); viewer.retries = 0; setStatus('connected', 'Conectado'); }
+      if (st === 'connected') { clearTimeout(connectTimer); viewer.retries = 0; applyReceiverBuffer(pc); setStatus('connected', 'Conectado'); }
       else if (st === 'disconnected') {
         setStatus('connecting', 'Conexão instável... aguarde');
         viewer.discTimer = setTimeout(() => { if (viewer.call === call && pc.connectionState === 'disconnected') rtcFailed(); }, 5000);
@@ -843,6 +956,7 @@ function toggleFullscreen() {
   if (typeof Peer !== 'function') return fatal('Sem internet?', 'Não foi possível carregar o PeerJS. Verifique a conexão e recarregue a página.');
   S.role = localStorage.getItem('cineduo:host:' + code) === '1' ? 'host' : 'viewer';
   if (S.role === 'host') startHost(); else startViewer();
+  stats.start();
 })();
 </script>
 </body>
