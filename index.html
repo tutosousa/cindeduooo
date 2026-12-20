@@ -211,6 +211,18 @@ const PLAYOUT_BUFFER_MS = 0;                  // 0 = sem buffer extra (menor atr
 const MAX_RTC_RETRIES = 4;
 const REACTIONS = ['❤️', '😂', '😱'];
 
+// Servidores STUN/TURN: o TURN retransmite o vídeo quando a rede bloqueia a conexão direta (4G, roteador, etc.)
+const PEER_OPTS = {
+  debug: 1,
+  config: {
+    iceServers: [
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+      { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+      { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' },
+    ],
+  },
+};
+
 const $ = (id) => document.getElementById(id);
 const baseUrl = location.href.split('#')[0];
 
@@ -556,7 +568,7 @@ function startHost() {
 
 function connectHostPeer() {
   setStatus('connecting', 'Abrindo a sala...');
-  const peer = new Peer(ID_PREFIX + S.code, { debug: 1 });
+  const peer = new Peer(ID_PREFIX + S.code, PEER_OPTS);
   S.peer = peer;
   peer.on('open', () => updateHostStatus());
   peer.on('connection', handleViewerConn);
@@ -754,9 +766,20 @@ function startViewer() {
   showPlaceholder({ icon: '🍿', title: 'Entrando na sala...' });
   setStatus('connecting', 'Conectando...');
 
-  const peer = new Peer({ debug: 1 });
+  createViewerPeer();
+}
+
+function createViewerPeer() {
+  const peer = new Peer(PEER_OPTS);
   S.peer = peer;
-  peer.on('open', connectToHost);
+  // Se o servidor de sinalização não responder, recria a conexão em vez de ficar parado
+  const openTimer = setTimeout(() => {
+    if (peer.open || peer.destroyed || S.fatal) return;
+    setStatus('error', 'Servidor demorando... tentando de novo');
+    try { peer.destroy(); } catch (_) {}
+    createViewerPeer();
+  }, 12000);
+  peer.on('open', () => { clearTimeout(openTimer); connectToHost(); });
   peer.on('call', acceptCall);
   peer.on('disconnected', () => {
     if (peer.destroyed || S.fatal) return;
@@ -781,8 +804,19 @@ function connectToHost() {
   const conn = S.peer.connect(ID_PREFIX + S.code, { reliable: true, metadata: { token: viewer.token } });
   viewer.conn = conn;
   if (old) try { old.close(); } catch (_) {}
-  const timeout = setTimeout(() => { if (viewer.conn === conn && !conn.open) { try { conn.close(); } catch (_) {} scheduleReconnect(0); } }, 12000);
-  conn.on('open', () => { clearTimeout(timeout); viewer.retries = 0; });
+  const timeout = setTimeout(() => {
+    if (viewer.conn !== conn || conn.open) return;
+    try { conn.close(); } catch (_) {}
+    viewer.connFails = (viewer.connFails || 0) + 1;
+    setStatus('error', 'Não consegui conectar ao host · tentando de novo (' + viewer.connFails + ')');
+    showPlaceholder({
+      icon: '📡', title: 'Não consegui conectar ao computador do host',
+      text: 'Continuo tentando sozinho. Confira se a sala está aberta no computador do host. Se não mudar, troquem de rede (Wi-Fi em vez de 4G, ou o contrário) e recarreguem as duas páginas.',
+      retry: () => location.reload(),
+    });
+    scheduleReconnect(0);
+  }, 12000);
+  conn.on('open', () => { clearTimeout(timeout); viewer.retries = 0; viewer.connFails = 0; });
   conn.on('data', (d) => onViewerData(d));
   conn.on('close', () => {
     clearTimeout(timeout);
